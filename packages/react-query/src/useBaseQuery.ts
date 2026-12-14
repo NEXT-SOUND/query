@@ -104,6 +104,24 @@ export function useBaseQuery<
   const result = observer.getOptimisticResult(defaultedOptions)
 
   const shouldSubscribe = !isRestoring && subscribed
+  // next-sound: the store's snapshot moves to a new result only when a prop this component reads changed, by the same
+  // rule the observer notifies with (`notifyOnChangeProps`, else the props tracked through `trackResult`, and `error`
+  // under `throwOnError`). The observer's result is a new object whenever any field changes (`isStale`, `fetchStatus`),
+  // so a component that subscribed again (an `<Activity>` shown again) re-rendered for changes it never read.
+  const trackedProps = React.useRef(new Set<keyof QueryObserverResult>())
+  const snapshot = React.useRef<QueryObserverResult<TData, TError>>(undefined)
+  const getSnapshot = React.useCallback(() => {
+    const next = observer.getCurrentResult()
+    const previous = snapshot.current
+    if (
+      previous === undefined ||
+      previous === next ||
+      readsChange(observer.options, trackedProps.current, previous, next)
+    ) {
+      snapshot.current = next
+    }
+    return snapshot.current
+  }, [observer])
   React.useSyncExternalStore(
     React.useCallback(
       (onStoreChange) => {
@@ -119,8 +137,8 @@ export function useBaseQuery<
       },
       [observer, shouldSubscribe],
     ),
-    () => observer.getCurrentResult(),
-    () => observer.getCurrentResult(),
+    getSnapshot,
+    getSnapshot,
   )
 
   React.useEffect(() => {
@@ -169,6 +187,35 @@ export function useBaseQuery<
 
   // Handle result property usage tracking
   return !defaultedOptions.notifyOnChangeProps
-    ? observer.trackResult(result)
+    ? observer.trackResult(result, (key) => {
+        trackedProps.current.add(key)
+        // As the observer itself counts it: the promise follows the data.
+        if (key === 'promise') trackedProps.current.add('data')
+      })
     : result
+}
+
+/** Whether `next` changes a prop the component reads, by the rule `QueryObserver` notifies its listeners with. */
+function readsChange(
+  options: { notifyOnChangeProps?: unknown; throwOnError?: unknown },
+  trackedProps: Set<keyof QueryObserverResult>,
+  previous: QueryObserverResult<any, any>,
+  next: QueryObserverResult<any, any>,
+): boolean {
+  const { notifyOnChangeProps } = options
+  const value =
+    typeof notifyOnChangeProps === 'function'
+      ? notifyOnChangeProps()
+      : notifyOnChangeProps
+  if (value === 'all' || (!value && !trackedProps.size)) return true
+  const included = new Set<string>(
+    (value as Array<string> | undefined) ?? trackedProps,
+  )
+  if (options.throwOnError) included.add('error')
+  return Object.keys(next).some(
+    (key) =>
+      included.has(key) &&
+      next[key as keyof QueryObserverResult] !==
+        previous[key as keyof QueryObserverResult],
+  )
 }
